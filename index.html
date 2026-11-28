@@ -933,14 +933,30 @@ aside.chat{border-left:1px solid var(--line);background:var(--surface);display:f
   }
 
   // ---------------- prompt ----------------
+  function snapshot() {
+    const { C, R } = D(); const T = R.total; const tc = E.targetCheck(R); const d = E.diagnose(C, R, Object.fromEntries(H.campaignList().map(c => [c.campaign_id, c])));
+    const p = v => v === null || v === undefined ? null : Math.round(v * 1000) / 10;
+    const lines = [];
+    lines.push(`Totals: identified ${T.identified_people}; started registration ${T.started_registration_people}; registered ${T.registered_people}; confirmed ${T.confirmed_people}; cancelled ${T.cancelled_people}; waitlisted ${T.waitlisted_people}; still interested ${T.still_interested_people}; attendees ${T.attendees} (registered ${T.attendees_registered} + walk-ins ${T.attendees_walk_in}); show-up ${p(T.show_up_rate)}% of registered, ${p(T.show_up_rate_of_confirmed)}% of confirmed; net spend ₹${T.spend}; cost per registration ₹${Math.round(T.cost_per_registration || 0)}; cost per attendee ₹${Math.round(T.cost_per_attendee || 0)}; impressions ${T.impressions}; clicks ${T.clicks}; sessions ${T.sessions}; opt-outs ${T.opted_out}.`);
+    lines.push(`Attendance by day (distinct): ${R.attendanceByDay.map(x => x.day + ' ' + x.distinct_attendees).join(', ') || 'none yet'}; came both days ${R.bothDays}.`);
+    lines.push(tc ? `Target in force: ${tc.version} (from ${tc.effective_at}). ${tc.rows.map(r => `${r.label} ${r.actual} vs goal ${r.goal} (${p(r.pct)}%)`).join('; ')}. Budget ₹${tc.budget}, spent ₹${tc.spend} (${p(tc.budget_used)}%).` : 'No target version in force on this date.');
+    lines.push('Campaigns (id name | status | spend | identified | registered | confirmed | cancelled | attended | show-up% | ₹/reg | ₹/attendee | opt-out% | verdict):');
+    for (const c of H.campaignList()) { const m = R.per[c.campaign_id] || {}; const v = d.items.find(i => i.campaign_id === c.campaign_id); lines.push(`${c.campaign_id} ${c.campaign_name} | ${c.status} | ₹${m.spend || 0} | ${m.identified_people || 0} | ${m.registered_people || 0} | ${m.confirmed_people || 0} | ${m.cancelled_people || 0} | ${m.attendees || 0} | ${p(m.show_up_rate)} | ${m.cost_per_registration ? Math.round(m.cost_per_registration) : 'n/a'} | ${m.cost_per_attendee ? Math.round(m.cost_per_attendee) : 'n/a'} | ${p(m.opt_out_rate)} | ${v ? v.verdict : 'n/a'}`); }
+    lines.push(`Open tasks: ${H.openTasks().length}.`);
+    return lines.join('\n');
+  }
   function rules() {
     const { C } = D(); const camps = C.campaigns.map(c => `${c.campaign_id} ${c.campaign_name} (${c.channel || 'new'})`).join('; ');
     return `You are the Growth Analyst copilot inside the CampusFest growth center, used by the festival's growth team (lead: Vidit Jain). The team is planning a Mumbai 2026 college fest and uses the CampusFest 2025 dataset as last year's evidence.
 
 Facts about the app right now: the selected "as of" date is ${S.asOf} (end of day IST). Real today's date is ${new Date().toISOString().slice(0, 10)}. Campaigns: ${camps}. Data edits applied on top of the original source: ${S.edits.length}. Storage mode: ${S.mode}.
 
+CURRENT DATA SNAPSHOT (computed by the app's code from the live data just now, as of ${S.asOf}; it already reflects any data edits):
+${snapshot()}
+
 How to work:
-1. Every number you state must come from a tool result in THIS answer. Do not use numbers from memory or general knowledge, and do not reuse numbers from earlier turns without re-checking, because the data may have changed. For any arithmetic you report (shares, differences, ratios, projections), call calculate.
+0. Speed matters. If the snapshot above directly answers the question for the selected as-of date, answer from it without calling tools. Call tools for anything else: other dates, trends, period comparisons, filters or counts not in the snapshot, the 2026 plan, tasks, definitions, new arithmetic, or actions.
+1. Every number you state must come from the snapshot or a tool result in THIS answer. Do not use numbers from memory or general knowledge, and do not reuse numbers from earlier turns without re-checking, because the data may have changed. For any arithmetic you report (shares, differences, ratios, projections), call calculate.
 2. Default to the selected as-of date unless the user names another date.
 3. Lead with the direct answer in one or two sentences, then the supporting numbers. Be brief: short paragraphs or a few "- " bullets. No tables, no headings. Use ₹ and Indian digit grouping.
 4. Label clearly what is Evidence (from the data) and what is Assumption or judgement. Correlation in this data is not proof of cause; say so when explaining "why".
