@@ -425,15 +425,80 @@ aside.chat{border-left:1px solid var(--line);background:var(--surface);display:f
     ];
   }
 
-  root.GCEngine = { trapChecks, KEYS, TABLE_LABELS, decode, applyEdits, clean, compute, targetCheck, series, diagnose, plan, addDays, ratio };
+
+  function daysBetween(a, b) { return Math.round((new Date(b + 'T00:00:00Z') - new Date(a + 'T00:00:00Z')) / 86400000); }
+  const sumSeries = (C, metric, opts) => series(C, metric, opts).reduce((x, y) => x + y.value, 0);
+
+  // B. Pace to goal: what daily rate is needed to hit the registration goal by event start.
+  function pace(C, R) {
+    const evStart = C.ev.event_starts_at || ''; const evDay = evStart.slice(0, 10);
+    const goal = R.target ? Number(R.target.registration_goal) : null; const cur = R.total.registered_people;
+    const started = R.cutoff >= evStart;
+    const out = { event_day: evDay, goal, current: cur, event_started: started };
+    if (!goal || !evDay) return Object.assign(out, { applicable: false, note: 'No registration goal in force.' });
+    const last14 = sumSeries(C, 'registrations', { start: addDays(R.asOf, -13), end: R.asOf });
+    const rate = last14 / 14; out.rate_last14_per_day = rate;
+    if (started) return Object.assign(out, { applicable: false, final_gap: goal - cur, note: 'Event has started; registration pace no longer applies.' });
+    const daysLeft = Math.max(1, daysBetween(R.asOf, evDay));
+    const needed = Math.max(0, goal - cur);
+    const projected = cur + rate * daysLeft;
+    const hitDays = rate > 0 ? Math.ceil(needed / rate) : null;
+    // budget burn
+    const budget = R.target ? Number(R.target.marketing_budget_inr) : null; const spend14 = sumSeries(C, 'spend', { start: addDays(R.asOf, -13), end: R.asOf });
+    const burn = spend14 / 14; const projSpend = R.total.spend + burn * daysLeft;
+    return Object.assign(out, { applicable: true, days_left: daysLeft, needed, required_per_day: needed / daysLeft, projected_at_event: projected, projected_gap: goal - projected, on_track: projected >= goal, goal_hit_date: needed === 0 ? R.asOf : (hitDays === null ? null : addDays(R.asOf, hitDays)), goal_hit_before_event: needed === 0 || (hitDays !== null && hitDays <= daysLeft), budget, spend: R.total.spend, burn_last14_per_day: burn, projected_spend_at_event: projSpend, budget_on_track: budget ? projSpend <= budget : null });
+  }
+
+  // A. Early-warning alerts. Thresholds match the Slide 3 scale/change/stop rules.
+  const ALERT_RULES = { regDropPct: -0.30, regDropMinPrev: 10, optOutMultiple: 1.75, optOutMin: 5, confirmGapPts: 0.10, cancelRisePct: 0.5, cancelMin: 5, waitlistMin: 20 };
+  function alerts(C, R, D, P, tasks, today) {
+    const out = []; const add = (severity, title, detail, campaign_id, task_title, kpi) => out.push({ id: (campaign_id || 'all') + ':' + title, severity, title, detail, campaign_id: campaign_id || '', task_title, kpi });
+    const T = R.total; const fm = n => Math.round(n).toLocaleString('en-IN');
+    if (P.applicable && !P.on_track) add('High', 'Registrations behind goal pace', `Need ${fm(P.needed)} more registrations in ${P.days_left} days (${fm(P.required_per_day)}/day). Last 14 days ran at ${P.rate_last14_per_day.toFixed(1)}/day, projecting ${fm(P.projected_at_event)} vs goal ${fm(P.goal)}.`, '', 'Close registration gap: shift budget to lowest-cost channels', `Registrations/day ≥ ${Math.ceil(P.required_per_day)}`);
+    if (P.applicable && P.budget && P.budget_on_track === false) add('High', 'Budget will overrun before the event', `Spent ₹${fm(P.spend)} of ₹${fm(P.budget)}. At ₹${fm(P.burn_last14_per_day)}/day (last 14 days) spend reaches ₹${fm(P.projected_spend_at_event)} by the event.`, '', 'Cut spend on stop-verdict campaigns', 'Projected spend ≤ budget');
+    if (R.target && T.spend > Number(R.target.marketing_budget_inr)) add('High', 'Budget exceeded', `Net spend ₹${fm(T.spend)} is above the approved ₹${fm(Number(R.target.marketing_budget_inr))}.`, '', 'Freeze non-essential spend', 'Spend ≤ budget');
+    const pre = !D.eventStarted; const optAvg = T.opt_out_rate || 0;
+    for (const it of D.items) {
+      const m = R.per[it.campaign_id] || {}; const name = it.campaign_name;
+      if (it.verdict === 'Stop or restructure') add('High', `${name}: at the stop line`, it.reasons.join(' '), it.campaign_id, `Stop or restructure ${name}`, D.eventStarted ? 'Cost per attendee ≤ 1.0× average' : 'Cost per registration ≤ 1.0× average');
+      if (pre && it.trend.prev7 >= ALERT_RULES.regDropMinPrev && it.trend.change !== null && it.trend.change <= ALERT_RULES.regDropPct) add('Medium', `${name}: registrations dropped`, `${it.trend.last7} registrations in the last 7 days vs ${it.trend.prev7} the week before (${Math.round(it.trend.change * 100)}%).`, it.campaign_id, `Investigate ${name} registration drop`, 'Weekly registrations back to prior level');
+      if (m.opted_out >= ALERT_RULES.optOutMin && optAvg && m.opt_out_rate >= ALERT_RULES.optOutMultiple * optAvg) add('Medium', `${name}: high opt-outs`, `${(m.opt_out_rate * 100).toFixed(1)}% of identified people opted out vs ${(optAvg * 100).toFixed(1)}% overall. Over-contacting may be hurting the audience.`, it.campaign_id, `Reduce message frequency for ${name}`, `Opt-out rate ≤ ${(optAvg * 100).toFixed(1)}%`);
+      if (m.registered_people >= 30 && D.avgConf && m.registered_to_confirmed !== null && m.registered_to_confirmed < D.avgConf - ALERT_RULES.confirmGapPts) add('Medium', `${name}: low confirmation`, `${(m.registered_to_confirmed * 100).toFixed(1)}% of registrants confirmed vs ${(D.avgConf * 100).toFixed(1)}% average. A show-up risk before the event.`, it.campaign_id, `Reconfirmation push for ${name}`, 'Confirmation rate ≥ average');
+    }
+    if (pre) {
+      if (T.waitlisted_people >= ALERT_RULES.waitlistMin) add('Medium', 'People waiting on the waitlist', `${T.waitlisted_people} registrants are waitlisted. Releasing them before the event adds likely attendees.`, '', 'Release or confirm waitlisted registrants', 'Waitlist cleared 3 days before event');
+      const c7 = sumSeries(C, 'cancellations', { start: addDays(R.asOf, -6), end: R.asOf }), c14 = sumSeries(C, 'cancellations', { start: addDays(R.asOf, -13), end: addDays(R.asOf, -7) });
+      if (c7 >= ALERT_RULES.cancelMin && c14 > 0 && (c7 - c14) / c14 >= ALERT_RULES.cancelRisePct) add('Medium', 'Cancellations rising', `${c7} cancellations in the last 7 days vs ${c14} the week before.`, '', 'Call recent cancellers; fix the top reason', 'Weekly cancellations back to prior level');
+    }
+    const overdue = (tasks || []).filter(t => t.status !== 'Done' && t.due && t.due < today).length;
+    if (overdue) add('Low', 'Overdue tasks', `${overdue} open task(s) are past their due date.`, '', '', '');
+    const rank = { High: 0, Medium: 1, Low: 2 }; return out.sort((a, b) => rank[a.severity] - rank[b.severity]);
+  }
+
+  // C. What-if: apply budget moves / changes / parameter overrides to the plan and compare.
+  function simulatePlan(C, Rend, P, change) {
+    const before = plan(C, Rend, P);
+    const lines = P.lines.map(l => Object.assign({}, l)); const sc = change.scenario === 'base' ? 'base' : 'stretch';
+    const find = id => { const l = lines.find(x => x.campaign_id === id); if (!l) throw new Error('Unknown campaign ' + id); return l; };
+    for (const mv of change.moves || []) { const a = Number(mv.amount) || 0; const f = find(mv.from), t = find(mv.to); if (a > (Number(f[sc]) || 0)) throw new Error(`Cannot move ₹${a}: ${f.name} has only ₹${f[sc] || 0} in the ${sc} plan`); f[sc] = (Number(f[sc]) || 0) - a; t[sc] = (Number(t[sc]) || 0) + a; }
+    for (const bc of change.budgets || []) { find(bc.campaign_id)[sc] = Number(bc.budget) || 0; }
+    const P2 = Object.assign({}, P, change.params || {}, { lines });
+    const after = plan(C, Rend, P2);
+    const r = k => before.result[k], a = k => after.result[k];
+    return { scenario: sc, before: before.result[sc], after: after.result[sc], delta_unique_attendees: a(sc).unique_attendees - r(sc).unique_attendees, delta_spend: a(sc).spend - r(sc).spend,
+      campaigns: after.rows.map((row, i) => ({ campaign_id: row.campaign_id, name: row.name, budget_before: before.rows[i][sc].spend, budget_after: row[sc].spend, attendees_before: before.rows[i][sc].att, attendees_after: row[sc].att })).filter(x => x.budget_before !== x.budget_after || Math.abs(x.attendees_before - x.attendees_after) > 0.5), lines, params: P2 };
+  }
+
+  root.GCEngine = { pace, alerts, simulatePlan, ALERT_RULES, daysBetween, trapChecks, KEYS, TABLE_LABELS, decode, applyEdits, clean, compute, targetCheck, series, diagnose, plan, addDays, ratio };
 })(typeof window !== 'undefined' ? window : globalThis);
 </script>
 <script>(function () {
   const E = window.GCEngine;
   const RAW = JSON.parse(document.getElementById('raw-data').textContent);
   const ORIG = E.decode(RAW);
-  const HIST_END = ORIG.event.rows[0].history_end.slice(0, 10);
-  const HIST_START = ORIG.event.rows[0].history_start.slice(0, 10);
+  let BASE = ORIG, BASE_INFO = null;
+  let HIST_END = ORIG.event.rows[0].history_end.slice(0, 10);
+  let HIST_START = ORIG.event.rows[0].history_start.slice(0, 10);
   const OWNERS = ['Meera Iyer', 'Arjun Verma', 'Nisha Rao', 'Dev Malhotra', 'Vidit Jain'];
   const STATUSES = ['To do', 'In progress', 'Done'];
   const DEFAULT_PLAN = {
@@ -443,7 +508,7 @@ aside.chat{border-left:1px solid var(--line);background:var(--surface);display:f
   const S = { edits: [], meta: {}, tasks: [], plan: null, asOf: HIST_END, tab: 'overview', mode: 'loading', chatOpen: window.innerWidth > 900, data: { table: 'daily', q: '', page: 0 } };
   window.GC_STATE = S;
   let C, R, Rend;
-  function recompute() { C = E.clean(E.applyEdits(ORIG, S.edits)); R = E.compute(C, S.asOf); Rend = E.compute(C, HIST_END); window.GC_DERIVED = { C, R, Rend }; }
+  function recompute() { C = E.clean(E.applyEdits(BASE, S.edits)); R = E.compute(C, S.asOf); Rend = E.compute(C, HIST_END); window.GC_DERIVED = { C, R, Rend }; }
 
   // ---------- helpers ----------
   function h(tag, attrs, ...kids) {
@@ -538,8 +603,10 @@ aside.chat{border-left:1px solid var(--line);background:var(--surface);display:f
     const lines = C.campaigns.map(c => Object.assign({ campaign_id: c.campaign_id, name: c.campaign_name, base: 0, stretch: 0, assumedCPA: '', assumedShow: '' }, (P.lines || {})[c.campaign_id] || {}));
     return { params, lines, auto, raw: p };
   }
+  function planP() { const I = planInput(); return Object.assign({}, I.params, { lines: I.lines }); }
+  function alertsNow() { const D = E.diagnose(C, R, Object.fromEntries(campaignList().map(c => [c.campaign_id, c]))); return E.alerts(C, R, D, E.pace(C, R), S.tasks, today()); }
   function planResult() { const I = planInput(); return Object.assign(E.plan(C, Rend, Object.assign({}, I.params, { lines: I.lines })), { input: I }); }
-  window.GC_HELPERS = { campaignList, campaignName, openTasks, planResult, planInput, HIST_END, HIST_START, OWNERS, recompute: () => recompute() };
+  window.GC_HELPERS = { campaignList, campaignName, openTasks, planResult, planInput, OWNERS, recompute: () => recompute(), base: () => BASE, baseInfo: () => BASE_INFO, alertsNow: () => alertsNow(), paceNow: () => E.pace(C, R), planP: () => planP(), get HIST_END() { return HIST_END; }, get HIST_START() { return HIST_START; } };
 
   // ---------- charts ----------
   function lineChart(series, opt) {
@@ -592,7 +659,7 @@ aside.chat{border-left:1px solid var(--line);background:var(--surface);display:f
   window.GC_toggleChat = open => { S.chatOpen = open === undefined ? !S.chatOpen : open; layout(); renderTop(); };
   function layout() { document.getElementById('body').className = 'body' + (S.chatOpen ? ' withchat' : ''); document.getElementById('chat').hidden = !S.chatOpen; }
 
-  function renderAll() { if (!C) return; renderTop(); const m = document.getElementById('main'); const y = m.scrollTop; m.replaceChildren(); if (S.mode === 'local' && S.modeReason) m.append(h('div', { class: 'banner' }, S.modeReason)); const fn = { overview: renderOverview, campaigns: renderCampaigns, plan: renderPlan, tasks: renderTasks, data: renderData, method: renderMethod }[S.tab]; fn(m); m.scrollTop = y; }
+  function renderAll() { if (!C) return; renderTop(); const m = document.getElementById('main'); const y = m.scrollTop; m.replaceChildren(); if (S.mode === 'local' && S.modeReason) m.append(h('div', { class: 'banner' }, S.modeReason)); if (BASE_INFO && S.tab !== 'data') m.append(h('div', { class: 'banner info' }, `Showing imported file “${BASE_INFO.name}”, not the original dataset. `, h('button', { class: 'btn sm', onclick: () => useOriginal() }, 'Back to original'))); const fn = { overview: renderOverview, campaigns: renderCampaigns, plan: renderPlan, tasks: renderTasks, data: renderData, method: renderMethod }[S.tab]; fn(m); m.scrollTop = y; }
   window.GC_RENDER = () => { recompute(); renderAll(); };
 
   // ---------- overview ----------
@@ -657,10 +724,23 @@ aside.chat{border-left:1px solid var(--line);background:var(--surface);display:f
     att.append(h('div', { class: 'kpis' }, R.attendanceByDay.map(d => k(d.day + ' distinct', fmt(d.distinct_attendees))), k('Came both days', fmt(R.bothDays)), k('Walk-ins (no registration)', fmt(T.attendees_walk_in)), k('Open tasks', fmt(openTasks().length))));
     const dq = C.quality.duplicates; const dqTxt = Object.entries(dq).filter(([, v]) => v).map(([kk, v]) => `${v} in ${kk}`).join(', ');
     att.append(h('p', { class: 'sub', style: 'margin-top:.7rem' }, `Import copies removed: ${dqTxt || 'none'}. Internal, staff and test people excluded. Daily figures add up to ${fmt(R.attendanceByDay.reduce((a, b) => a + b.distinct_attendees, 0))} but unique attendees are ${fmt(T.attendees)}, so never add days together. ${S.edits.length ? S.edits.length + ' data edit(s) applied on top of the original source.' : 'Showing the original source data.'}`));
-    const tc = E.trapChecks(E.applyEdits(ORIG, S.edits), C, R);
+    const tc = E.trapChecks(E.applyEdits(BASE, S.edits), C, R);
     const trapP = h('section', { class: 'panel', id: 'data-traps' }, h('div', { class: 'head' }, h('h2', null, 'Data traps handled'), h('span', { class: 'sub' }, 'The naive number vs the number this app uses, as of ' + S.asOf)),
       h('div', { class: 'scroll' }, h('table', null, h('thead', null, h('tr', null, h('th', null, 'Trap'), h('th', { class: 'n' }, 'Naive'), h('th', { class: 'n' }, 'Correct'), h('th', null, 'Why'))), h('tbody', null, tc.map(t => h('tr', null, h('td', null, t.trap), h('td', { class: 'n' }, t.money ? inr(t.naive) : fmt(t.naive)), h('td', { class: 'n' }, h('strong', null, t.correct === null ? 'not people' : (t.money ? inr(t.correct) : fmt(t.correct)))), h('td', { class: 'sub' }, t.why)))))));
-    m.append(h('div', { class: 'grid' }, hero, h('div', { class: 'grid g2' }, tgt, chartP), h('div', { class: 'grid g2' }, dec, h('div', { class: 'grid' }, costP, att)), trapP));
+    const AL = alertsNow();
+    const alertP = h('section', { class: 'panel', id: 'alerts' }, h('div', { class: 'head' }, h('h2', null, AL.length ? `Alerts (${AL.length})` : 'No alerts'), h('span', { class: 'sub' }, 'Checked automatically against the scale / change / stop rules')));
+    if (!AL.length) alertP.append(h('p', { class: 'sub' }, 'Nothing crosses a warning threshold on this date.'));
+    const al = h('div', { class: 'decide' });
+    for (const a of AL) { const cls = a.severity === 'High' ? 'Stop' : a.severity === 'Medium' ? 'Change' : 'Early'; al.append(h('div', { class: 'item ' + cls }, h('div', { class: 'row1' }, h('strong', null, a.title), h('span', { class: 'chip ' + cls }, a.severity)), h('p', null, a.detail), a.task_title ? h('button', { class: 'btn sm', onclick: () => taskModal({ title: a.task_title, campaign_id: a.campaign_id, priority: a.severity === 'High' ? 'High' : 'Medium', kpi: a.kpi, rationale: a.detail, source: 'Alert' }) }, 'Create task') : h('button', { class: 'btn sm', onclick: () => { S.tab = 'tasks'; renderAll(); } }, 'Open tasks'))); }
+    alertP.append(al);
+    const PC = E.pace(C, R);
+    const paceP = h('section', { class: 'panel', id: 'pace' }, h('div', { class: 'head' }, h('h2', null, 'Pace to registration goal'), h('span', { class: 'sub' }, PC.goal ? `Goal ${fmt(PC.goal)} by ${PC.event_day}` : '')));
+    const kk = (l, v, cls) => h('div', { class: 'kpi' }, h('div', { class: 'k' }, l), h('div', { class: 'v' + (cls ? ' ' + cls : '') }, v));
+    if (PC.applicable) {
+      paceP.append(h('div', { class: 'kpis' }, kk('Still needed', fmt(PC.needed)), kk('Days left', fmt(PC.days_left)), kk('Needed per day', fmt(PC.required_per_day)), kk('Last 14 days per day', PC.rate_last14_per_day.toFixed(1)), kk('Projected at event', fmt(PC.projected_at_event)), kk('Goal reached on', PC.goal_hit_date || 'not at this pace')));
+      paceP.append(h('p', { class: PC.on_track ? 'sub' : 'overdue', style: 'margin-top:.6rem' }, PC.on_track ? 'On track at the current pace.' : `Off track: about ${fmt(PC.projected_gap)} short at the current pace.`), PC.budget ? h('p', { class: 'sub' }, `Budget: ${inr(PC.spend)} spent; at ${inr(PC.burn_last14_per_day)}/day spend reaches ${inr(PC.projected_spend_at_event)} by the event vs ${inr(PC.budget)} approved.`) : '');
+    } else paceP.append(h('p', { class: 'sub' }, PC.event_started ? `The event has started, so pace no longer applies. Final registrations ${fmt(PC.current)} vs goal ${fmt(PC.goal)}. Pick an earlier date above to see the pace as it looked during the campaign.` : PC.note));
+    m.append(h('div', { class: 'grid' }, h('div', { class: 'grid g2' }, alertP, paceP), hero, h('div', { class: 'grid g2' }, tgt, chartP), h('div', { class: 'grid g2' }, dec, h('div', { class: 'grid' }, costP, att)), trapP));
   }
 
   // ---------- campaigns ----------
@@ -766,14 +846,27 @@ aside.chat{border-left:1px solid var(--line);background:var(--surface);display:f
       body.append(h('tr', null, h('td', null, row.name), h('td', { class: 'sub' }, row.source), h('td', { class: 'n' }, inr(row.spend2025)), h('td', { class: 'n' }, inr(row.cpa2025)), h('td', { class: 'n' }, pct(row.show2025)), h('td', { class: 'n' }, inp('base')), h('td', { class: 'n' }, fmt(row.base.att)), h('td', { class: 'n' }, inp('stretch')), h('td', { class: 'n' }, fmt(row.stretch.att)), h('td', { class: 'n' }, isNew ? inp('assumedCPA', 80) : '—'), h('td', { class: 'n' }, isNew ? inp('assumedShow', 70) : '—')));
     }
     tb.append(body);
+    const camps = C.campaigns.map(c => h('option', { value: c.campaign_id }, c.campaign_name));
+    const wf = { scenario: h('select', null, h('option', { value: 'base' }, 'Base case'), h('option', { value: 'stretch' }, 'Stretch')), from: h('select', null, camps.map(o => o.cloneNode(true))), to: h('select', null, camps.map(o => o.cloneNode(true))), amount: h('input', { type: 'number', value: 20000, step: 1000 }) };
+    wf.from.value = 'C03'; wf.to.value = 'C04';
+    const wout = h('div', { 'aria-live': 'polite' });
+    let lastSim = null;
+    const runSim = () => { try { const sim = E.simulatePlan(C, Rend, planP(), { scenario: wf.scenario.value, moves: [{ from: wf.from.value, to: wf.to.value, amount: Number(wf.amount.value) }] }); lastSim = sim;
+      wout.replaceChildren(h('div', { class: 'kpis', style: 'margin-top:.7rem' }, kk2('Unique attendees', `${fmt(sim.before.unique_attendees)} → ${fmt(sim.after.unique_attendees)}`), kk2('Change', (sim.delta_unique_attendees >= 0 ? '+' : '') + fmt(sim.delta_unique_attendees)), kk2('₹ per attendee', `${inr(sim.before.cost_per_attendee)} → ${inr(sim.after.cost_per_attendee)}`)),
+        h('p', { class: 'sub' }, sim.campaigns.map(c => `${c.name}: ${inr(c.budget_before)} → ${inr(c.budget_after)}, ${fmt(c.attendees_before)} → ${fmt(c.attendees_after)} attendees`).join('. ') + '. Diminishing returns apply to the receiving campaign.'),
+        h('button', { class: 'btn primary', onclick: async () => { const P2 = JSON.parse(JSON.stringify(S.plan || DEFAULT_PLAN)); P2.lines = P2.lines || {}; for (const l of lastSim.lines) { P2.lines[l.campaign_id] = Object.assign({}, P2.lines[l.campaign_id] || {}, { base: l.base, stretch: l.stretch }); } await API.savePlan(P2); toast('Plan updated with this move'); } }, 'Apply this move to the plan')); }
+      catch (err) { wout.replaceChildren(h('p', { class: 'overdue' }, String(err.message || err))); } };
+    function kk2(l, v) { return h('div', { class: 'kpi' }, h('div', { class: 'k' }, l), h('div', { class: 'v' }, v)); }
+    m.append(h('section', { class: 'panel', style: 'margin-top:1rem', id: 'what-if' }, h('h2', null, 'What if we move budget?'), h('p', { class: 'sub' }, 'Try a reallocation without changing the saved plan.'),
+      h('div', { class: 'form' }, h('label', null, 'Scenario', wf.scenario), h('label', null, 'Move from', wf.from), h('label', null, 'Move to', wf.to), h('label', null, 'Amount (₹)', wf.amount)), h('div', { style: 'margin-top:.6rem' }, h('button', { class: 'btn accent', onclick: runSim }, 'Simulate')), wout));
     m.append(h('section', { class: 'panel', style: 'margin-top:1rem', id: 'plan-inputs' }, h('div', { class: 'head' }, h('h2', null, 'Assumptions'), h('div', null, h('button', { class: 'btn ghost', onclick: async () => { await API.savePlan(JSON.parse(JSON.stringify(DEFAULT_PLAN))); toast('Plan reset to defaults'); } }, 'Reset to defaults'), ' ', h('button', { class: 'btn primary', onclick: async () => { await API.savePlan(P); toast('Plan saved and recalculated'); } }, 'Save and recalculate'))), form, h('h3', { style: 'margin-top:1rem' }, 'Budget by campaign'), h('div', { class: 'scroll' }, tb), h('p', { class: 'sub' }, `Capacity check: the venue can hold about ${fmt(res.maxUniqueByCapacity)} unique attendees across two days at this day-1 share. The headline artist fee is outside the marketing budget.`)));
   }
 
   // ---------- data ----------
   function renderData(m) {
-    const D = S.data; const tname = D.table; const tb = C.c[tname]; const origRows = ORIG[tname].rows.length; const kf = E.KEYS[tname];
-    const cols = ORIG[tname].cols; const q = D.q.trim().toLowerCase();
-    const curRows = E.applyEdits(ORIG, S.edits)[tname].rows; // pre-dedupe view so import copies stay visible
+    const D = S.data; const tname = D.table; const tb = C.c[tname]; const origRows = ORIG[tname] ? ORIG[tname].rows.length : 0; const kf = E.KEYS[tname];
+    const cols = BASE[tname].cols; const q = D.q.trim().toLowerCase();
+    const curRows = E.applyEdits(BASE, S.edits)[tname].rows; // pre-dedupe view so import copies stay visible
     const rows = q ? curRows.filter(r => cols.some(c => r[c] !== null && String(r[c]).toLowerCase().includes(q))) : curRows;
     const per = 50; const pages = Math.max(1, Math.ceil(rows.length / per)); D.page = Math.min(D.page, pages - 1);
     const editedKeys = new Set(S.edits.filter(e => e.table === tname).map(e => String(e.key)));
@@ -788,7 +881,8 @@ aside.chat{border-left:1px solid var(--line);background:var(--surface);display:f
     }
     table.append(body);
     const log = h('div', null, h('h3', null, `Change log (${S.edits.length})`), S.edits.length ? h('ul', null, S.edits.slice().sort((a, b) => String(b.at).localeCompare(String(a.at))).map(e => h('li', null, `${E.TABLE_LABELS[e.table] || e.table}: ${e.op} ${e.key}${e.fields ? ' → ' + JSON.stringify(e.fields) : ''} (${String(e.at).slice(0, 16).replace('T', ' ')}) `, h('button', { class: 'btn sm ghost', onclick: () => API.removeEdit(e.id).then(() => toast('Change undone')) }, 'Undo')))) : h('p', { class: 'sub' }, 'No changes. Every number reflects the original source file.'));
-    m.append(h('section', { class: 'panel', id: 'data' }, h('div', { class: 'head' }, h('h2', null, 'Source data'), h('div', null, h('button', { class: 'btn', onclick: () => addRowModal(tname) }, 'Add row'), ' ', h('button', { class: 'btn danger', disabled: !S.edits.length, onclick: async () => { await API.resetEdits(); toast('All data reset to the original source'); } }, 'Reset to original'))),
+    m.append(h('section', { class: 'panel', id: 'data' }, h('div', { class: 'head' }, h('h2', null, 'Source data'), h('div', null, h('button', { class: 'btn', onclick: () => importDataset() }, 'Import dataset (.xlsx)'), ' ', BASE_INFO ? h('button', { class: 'btn', onclick: () => useOriginal() }, 'Back to original file') : '', ' ', h('button', { class: 'btn', onclick: () => addRowModal(tname) }, 'Add row'), ' ', h('button', { class: 'btn danger', disabled: !S.edits.length, onclick: async () => { await API.resetEdits(); toast('All data reset to the original source'); } }, 'Reset to original'))),
+      BASE_INFO ? h('div', { class: 'banner info' }, `Using imported file “${BASE_INFO.name}” (loaded ${BASE_INFO.at}). ${BASE_INFO.summary}`) : '',
       h('p', { class: 'sub' }, `Click a cell to edit it. The original file is never changed: edits are stored as a change log and applied on top, so every chart, verdict and copilot answer updates. ${E.TABLE_LABELS[tname]}: ${fmt(origRows)} original rows, ${fmt(curRows.length)} now (before removing import copies).`),
       h('div', { class: 'filters' }, sel, search, h('span', { class: 'sub' }, `${fmt(rows.length)} matching rows`)), h('div', { class: 'scroll' }, table),
       h('div', { class: 'pager' }, h('button', { class: 'btn sm', disabled: D.page === 0, onclick: () => { D.page--; renderAll(); } }, 'Previous'), `Page ${D.page + 1} of ${pages}`, h('button', { class: 'btn sm', disabled: D.page >= pages - 1, onclick: () => { D.page++; renderAll(); } }, 'Next')), log));
@@ -800,12 +894,67 @@ aside.chat{border-left:1px solid var(--line);background:var(--surface);display:f
     inp.addEventListener('keydown', e => { if (e.key === 'Enter') commit(true); if (e.key === 'Escape') commit(false); }); inp.addEventListener('blur', () => commit(true));
   }
   function addRowModal(table) {
-    const cols = ORIG[table].cols; const sample = ORIG[table].rows[0] || {}; const f = {};
+    const cols = BASE[table].cols; const sample = BASE[table].rows[0] || {}; const f = {};
     const box = h('div', { class: 'box' }, h('h2', null, 'Add row to ' + E.TABLE_LABELS[table]), h('p', { class: 'sub' }, `Use the same formats as existing rows. Example: ${JSON.stringify(sample).slice(0, 220)}…`),
       h('div', { class: 'form' }, cols.map(c => h('label', null, c, f[c] = h('input', { placeholder: sample[c] === null ? '' : String(sample[c]) })))),
       h('div', { class: 'acts' }, h('button', { class: 'btn ghost', onclick: () => md.remove() }, 'Cancel'), h('button', { class: 'btn primary', onclick: async () => { const kf = E.KEYS[table]; if (!f[kf].value) { f[kf].focus(); return; } const row = {}; for (const c of cols) row[c] = coerce(sample[c], f[c].value); await API.addEdit({ table, op: 'insert', key: row[kf], row, note: 'Added row' }); md.remove(); toast('Row added. Analytics updated.'); } }, 'Add row')));
     const md = h('div', { class: 'modal' }, box); document.body.append(md);
   }
+
+
+  // ---------- F. import a changed dataset ----------
+  const SHEETS = { 'Event': 'event', 'Targets': 'targets', 'Campaigns': 'campaigns', 'Daily Marketing': 'daily', 'People': 'people', 'Interest and Engagement': 'interactions', 'Registrations': 'registrations', 'Registration History': 'history', 'Check-ins': 'checkins' };
+  function loadScript(src) { return new Promise((res, rej) => { if (window.XLSX) return res(); const sc = document.createElement('script'); sc.src = src; sc.onload = res; sc.onerror = () => rej(new Error('Could not load the Excel reader')); document.head.append(sc); }); }
+  function normDate(v, dateOnly) {
+    if (v === null || v === undefined || v === '') return null;
+    if (typeof v === 'number') { const d = new Date(Math.round((v - 25569) * 86400000)); const iso = d.toISOString(); return dateOnly ? iso.slice(0, 10) : iso.slice(0, 10) + ' ' + iso.slice(11, 19); }
+    let s = String(v).trim().replace('T', ' ').replace(/([+-]\d{2}:?\d{2}|Z)$/, '').trim();
+    if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return dateOnly ? s : s + ' 00:00:00';
+    if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/.test(s)) s += ':00';
+    return dateOnly ? s.slice(0, 10) : s.slice(0, 19);
+  }
+  const isDateCol = c => /_at$/.test(c) || c === 'activity_date' || c === 'history_start' || c === 'history_end';
+  function parseWorkbook(wb) {
+    const out = {}; const notes = [];
+    for (const [sheet, key] of Object.entries(SHEETS)) {
+      const ws = wb.Sheets[sheet] || wb.Sheets[Object.keys(wb.Sheets).find(n => n.trim().toLowerCase() === sheet.toLowerCase())];
+      if (!ws) { out[key] = ORIG[key]; notes.push(`${sheet}: missing, kept original`); continue; }
+      const rows = window.XLSX.utils.sheet_to_json(ws, { defval: null, raw: true });
+      const cols = ORIG[key].cols; const miss = cols.filter(c => rows.length && !(c in rows[0]));
+      if (miss.length) notes.push(`${sheet}: missing columns ${miss.join(', ')}`);
+      out[key] = { cols, rows: rows.map(r => { const o = {}; for (const c of cols) { let v = r[c] === undefined ? null : r[c]; if (isDateCol(c)) v = normDate(v, c === 'activity_date'); else if (typeof v === 'string' && v.trim() === '') v = null; else if (typeof v === 'string' && (v === 'TRUE' || v === 'FALSE')) v = v === 'TRUE'; o[c] = v; } return o; }) };
+    }
+    return { tables: out, notes };
+  }
+  function idb() { return new Promise((res, rej) => { try { const r = indexedDB.open('gc-import', 1); r.onupgradeneeded = () => r.result.createObjectStore('kv'); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); } catch (e) { rej(e); } }); }
+  async function idbSet(k, v) { try { const db = await idb(); await new Promise((res, rej) => { const tx = db.transaction('kv', 'readwrite'); v === null ? tx.objectStore('kv').delete(k) : tx.objectStore('kv').put(v, k); tx.oncomplete = res; tx.onerror = () => rej(tx.error); }); } catch (e) { } }
+  async function idbGet(k) { try { const db = await idb(); return await new Promise((res, rej) => { const tx = db.transaction('kv', 'readonly'); const q = tx.objectStore('kv').get(k); q.onsuccess = () => res(q.result || null); q.onerror = () => rej(q.error); }); } catch (e) { return null; } }
+  function setBase(tables, info) {
+    BASE = tables; BASE_INFO = info; const ev = (BASE.event.rows[0] || {});
+    HIST_END = (ev.history_end || ORIG.event.rows[0].history_end).slice(0, 10); HIST_START = (ev.history_start || ORIG.event.rows[0].history_start).slice(0, 10);
+    S.asOf = HIST_END; recompute(); renderAll();
+  }
+  function importDataset() {
+    const inp = h('input', { type: 'file', accept: '.xlsx,.xls', style: 'display:none' }); document.body.append(inp);
+    inp.addEventListener('change', async () => {
+      const f = inp.files[0]; inp.remove(); if (!f) return;
+      try {
+        toast('Reading ' + f.name + '…');
+        await loadScript('https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js');
+        const wb = window.XLSX.read(await f.arrayBuffer(), { type: 'array' });
+        const { tables, notes } = parseWorkbook(wb);
+        const before = E.compute(E.clean(ORIG), ORIG.event.rows[0].history_end.slice(0, 10)).total;
+        const evEnd = ((tables.event.rows[0] || {}).history_end || ORIG.event.rows[0].history_end).slice(0, 10);
+        const after = E.compute(E.clean(tables), evEnd).total;
+        const rowDiff = Object.entries(SHEETS).map(([sh, k]) => ORIG[k].rows.length !== tables[k].rows.length ? `${sh} ${ORIG[k].rows.length}→${tables[k].rows.length} rows` : null).filter(Boolean);
+        const summary = `Attendees ${fmt(before.attendees)}→${fmt(after.attendees)}, registered ${fmt(before.registered_people)}→${fmt(after.registered_people)}, spend ${inr(before.spend)}→${inr(after.spend)}. ${rowDiff.length ? rowDiff.join('; ') + '.' : 'Same row counts as the original.'} ${notes.join('. ')}`;
+        const info = { name: f.name, at: new Date().toLocaleString('en-IN'), summary };
+        await idbSet('base', { tables, info }); setBase(tables, info); S.tab = 'data'; renderAll(); toast('Imported. Every chart and the copilot now use this file.');
+      } catch (err) { toast('Import failed: ' + (err.message || err)); }
+    });
+    inp.click();
+  }
+  async function useOriginal() { await idbSet('base', null); setBase(ORIG, null); toast('Back to the original dataset'); }
 
   // ---------- method ----------
   function renderMethod(m) {
@@ -829,6 +978,7 @@ aside.chat{border-left:1px solid var(--line);background:var(--surface);display:f
   window.addEventListener('resize', (() => { let t; return () => { clearTimeout(t); t = setTimeout(() => renderAll(), 250); }; })());
   recompute(); layout(); renderAll();
   Store.init();
+  idbGet('base').then(v => { if (v && v.tables && v.info) setBase(v.tables, v.info); });
 })();
 </script>
 <script>(function () {
@@ -879,6 +1029,15 @@ aside.chat{border-left:1px solid var(--line);background:var(--surface);display:f
     { name: 'query_records', description: 'Flexible count over cleaned person-level tables for questions other tools miss. Tables: people, interactions, registrations, latest_status (latest status per registration as of date), checkins, daily, tasks. Filters [{field, op, value}] with op eq|ne|in|contains|gt|gte|lt|lte|is_null|not_null. Optional distinct (field to count unique values), group_by (field, or "date"/"week" derived from the main timestamp), sum (numeric field). external_only defaults true. Rows after as_of are excluded.',
       inputSchema: { type: 'object', properties: { table: { type: 'string' }, filters: { type: 'array', items: { type: 'object', properties: { field: { type: 'string' }, op: { type: 'string' }, value: { type: 'string', description: 'For op in, comma-separated values' } }, required: ['field', 'op'] } }, distinct: { type: 'string' }, group_by: { type: 'string' }, sum: { type: 'string' }, external_only: { type: 'boolean' }, as_of: { type: 'string' } }, required: ['table'] },
       execute: (i) => queryRecords(i) },
+    { name: 'get_alerts_and_pace', description: 'Early-warning alerts as of a date (behind goal pace, budget overrun, stop-line campaigns, registration drops, high opt-outs, low confirmation, waitlist, rising cancellations, overdue tasks) plus pace to the registration goal: needed per day, last-14-day rate, projection at event, date the goal is reached, projected spend vs budget.',
+      inputSchema: { type: 'object', properties: { as_of: { type: 'string' } } },
+      execute: (i) => { const a = asOfOr(i.as_of); const { C } = D(); const R = computeAt(a); const d = E.diagnose(C, R, Object.fromEntries(H.campaignList().map(c => [c.campaign_id, c]))); const P = E.pace(C, R);
+        return { as_of: a, pace: roundObj(P), alerts: E.alerts(C, R, d, P, S.tasks, new Date().toISOString().slice(0, 10)).map(x => ({ severity: x.severity, title: x.title, detail: x.detail, campaign_id: x.campaign_id, suggested_task: x.task_title, kpi: x.kpi })), thresholds: E.ALERT_RULES }; } },
+    { name: 'simulate_plan_change', description: 'What-if on the 2026 plan without saving: move budget between campaigns, set a campaign budget, or override assumptions (elasticity, showLift, showCap, headlineRegs, headlineShow, capacityPerDay, walkInRate, day1Share, idToReg). Returns before/after unique attendees, spend, cost per attendee and affected campaigns.',
+      inputSchema: { type: 'object', properties: { scenario: { type: 'string', enum: ['base', 'stretch'] }, moves: { type: 'array', items: { type: 'object', properties: { from: { type: 'string' }, to: { type: 'string' }, amount: { type: 'number' } }, required: ['from', 'to', 'amount'] } }, budgets: { type: 'array', items: { type: 'object', properties: { campaign: { type: 'string' }, budget: { type: 'number' } }, required: ['campaign', 'budget'] } }, params: { type: 'object', properties: { elasticity: { type: 'number' }, showLift: { type: 'number' }, showCap: { type: 'number' }, headlineRegs: { type: 'number' }, headlineShow: { type: 'number' }, capacityPerDay: { type: 'number' }, walkInRate: { type: 'number' }, day1Share: { type: 'number' }, idToReg: { type: 'number' } } } } },
+      execute: (i) => { const { C, Rend } = D(); const moves = (i.moves || []).map(m => ({ from: resolveCampaign(m.from), to: resolveCampaign(m.to), amount: Number(m.amount) })); const budgets = (i.budgets || []).map(b => ({ campaign_id: resolveCampaign(b.campaign), budget: Number(b.budget) }));
+        const sim = E.simulatePlan(C, Rend, H.planP(), { scenario: i.scenario || 'base', moves, budgets, params: i.params || {} });
+        return { scenario: sim.scenario, before: roundObj(sim.before), after: roundObj(sim.after), delta_unique_attendees: r2(sim.delta_unique_attendees), delta_spend: sim.delta_spend, changed_campaigns: sim.campaigns.map(roundObj), note: 'Model output with labelled assumptions; not saved. The user can apply it in the Plan tab.' }; } },
     { name: 'get_plan_2026', description: 'The Mumbai 2026 projection (base case and stretch) recomputed from current data and saved assumptions: per-campaign budgets, cost per attendee, registrations, attendees, walk-ins, capacity check. Everything here is a model with labelled assumptions, not observed data.',
       inputSchema: { type: 'object', properties: {} },
       execute: () => { const P = H.planResult(); return { assumptions: P.params, auto_from_data: P.input.auto, result: { base: roundObj(P.result.base), stretch: roundObj(P.result.stretch), max_unique_by_capacity: r2(P.result.maxUniqueByCapacity) }, campaigns: P.rows.map(r => ({ campaign_id: r.campaign_id, name: r.name, basis: r.source, cpa_2025: r2(r.cpa2025), show_2025: r4(r.show2025), base_budget: r.base.spend, base_attendees: r2(r.base.att), stretch_budget: r.stretch.spend, stretch_attendees: r2(r.stretch.att) })) }; } },
@@ -888,7 +1047,7 @@ aside.chat{border-left:1px solid var(--line);background:var(--surface);display:f
         return { today: new Date().toISOString().slice(0, 10), count: t.length, tasks: t.slice(0, 40).map(x => ({ id: x.id, title: x.title, campaign: H.campaignName(x.campaign_id), owner: x.owner, due: x.due, status: x.status, priority: x.priority, kpi: x.kpi, rationale: x.rationale, source: x.source })) }; } },
     { name: 'get_data_definitions', description: 'How each number is counted, what the dataset covers, and what it does NOT contain. Call this before saying the data cannot answer something, and when the user asks how a metric is defined.',
       inputSchema: { type: 'object', properties: {} },
-      execute: () => ({ trap_checks_naive_vs_correct: E.trapChecks(E.applyEdits(E.decode(JSON.parse(document.getElementById('raw-data').textContent)), S.edits), D().C, D().R).map(t => ({ trap: t.trap, naive: t.naive, correct: t.correct })), coverage: '15 Jan to 20 Apr 2025, fictional CampusFest 2025, event 12-13 Apr 2025 (used as last year\'s baseline for a Mumbai 2026 plan).', tables: Object.values(E.TABLE_LABELS), definitions: { attendee: 'distinct external person with an admitted AND verified check-in', registered: 'distinct external person with a registration (cancelled still counted as registered)', status: 'latest status version per registration at or before the date', identified: 'external person first seen at or before the date, credited to first campaign', spend: 'net whole INR on posting date', attribution: 'campaign recorded on registration/check-in; walk-ins unattributed', anonymous: 'impressions/clicks/reach/sessions are event counts, not people; summed reach is not unique reach' }, interaction_types: ['page_visit', 'brochure_download', 'registration_start', 'event_question_submitted', 'nurture_email_sent', 'nurture_email_opened', 'nurture_email_clicked', 'opted_out'], not_in_data: ['age, gender, college, city or location of people', 'ticket prices, revenue, sponsorship', 'creative / ad-level or post-level results', 'unique reach across days', 'why people did not attend or cancelled', 'competitor events, weather, exam dates', 'any 2026 actuals (2026 figures are plan assumptions)', 'cost of walk-ins or offline activity'] }) },
+      execute: () => ({ trap_checks_naive_vs_correct: E.trapChecks(E.applyEdits(H.base(), S.edits), D().C, D().R).map(t => ({ trap: t.trap, naive: t.naive, correct: t.correct })), coverage: '15 Jan to 20 Apr 2025, fictional CampusFest 2025, event 12-13 Apr 2025 (used as last year\'s baseline for a Mumbai 2026 plan).', tables: Object.values(E.TABLE_LABELS), definitions: { attendee: 'distinct external person with an admitted AND verified check-in', registered: 'distinct external person with a registration (cancelled still counted as registered)', status: 'latest status version per registration at or before the date', identified: 'external person first seen at or before the date, credited to first campaign', spend: 'net whole INR on posting date', attribution: 'campaign recorded on registration/check-in; walk-ins unattributed', anonymous: 'impressions/clicks/reach/sessions are event counts, not people; summed reach is not unique reach' }, interaction_types: ['page_visit', 'brochure_download', 'registration_start', 'event_question_submitted', 'nurture_email_sent', 'nurture_email_opened', 'nurture_email_clicked', 'opted_out'], not_in_data: ['age, gender, college, city or location of people', 'ticket prices, revenue, sponsorship', 'creative / ad-level or post-level results', 'unique reach across days', 'why people did not attend or cancelled', 'competitor events, weather, exam dates', 'any 2026 actuals (2026 figures are plan assumptions)', 'cost of walk-ins or offline activity'] }) },
     { name: 'calculate', description: 'Exact arithmetic. Pass one expression using numbers, + - * / ( ) and ^. Use for EVERY calculation you report (shares, differences, projections), never mental math.',
       inputSchema: { type: 'object', properties: { expression: { type: 'string' } }, required: ['expression'] },
       execute: (i) => { const ex = String(i.expression || '').replace(/,/g, '').replace(/\^/g, '**'); if (!/^[0-9+\-*/().\s*e]+$/i.test(ex) || /[a-df-z]/i.test(ex)) throw new Error('Only numbers and + - * / ( ) ^ are allowed'); const v = Function('"use strict";return (' + ex + ')')(); if (typeof v !== 'number' || !isFinite(v)) throw new Error('Result is not a finite number'); return { expression: i.expression, result: Math.round(v * 1e6) / 1e6 }; } },
@@ -942,6 +1101,11 @@ aside.chat{border-left:1px solid var(--line);background:var(--surface);display:f
     lines.push(tc ? `Target in force: ${tc.version} (from ${tc.effective_at}). ${tc.rows.map(r => `${r.label} ${r.actual} vs goal ${r.goal} (${p(r.pct)}%)`).join('; ')}. Budget ₹${tc.budget}, spent ₹${tc.spend} (${p(tc.budget_used)}%).` : 'No target version in force on this date.');
     lines.push('Campaigns (id name | status | spend | identified | registered | confirmed | cancelled | attended | show-up% | ₹/reg | ₹/attendee | opt-out% | verdict):');
     for (const c of H.campaignList()) { const m = R.per[c.campaign_id] || {}; const v = d.items.find(i => i.campaign_id === c.campaign_id); lines.push(`${c.campaign_id} ${c.campaign_name} | ${c.status} | ₹${m.spend || 0} | ${m.identified_people || 0} | ${m.registered_people || 0} | ${m.confirmed_people || 0} | ${m.cancelled_people || 0} | ${m.attendees || 0} | ${p(m.show_up_rate)} | ${m.cost_per_registration ? Math.round(m.cost_per_registration) : 'n/a'} | ${m.cost_per_attendee ? Math.round(m.cost_per_attendee) : 'n/a'} | ${p(m.opt_out_rate)} | ${v ? v.verdict : 'n/a'}`); }
+    lines.push('Registrations last 7 days vs previous 7 (by campaign): ' + d.items.map(x => `${x.campaign_id} ${x.trend.last7} vs ${x.trend.prev7}`).join('; ') + '.');
+    const P = E.pace(C, R);
+    lines.push(P.applicable ? `Pace: need ${P.needed} more registrations in ${P.days_left} days (${Math.round(P.required_per_day * 10) / 10}/day); last 14 days ${Math.round(P.rate_last14_per_day * 10) / 10}/day; projected ${Math.round(P.projected_at_event)} vs goal ${P.goal} at event; projected spend ₹${Math.round(P.projected_spend_at_event)} vs budget ₹${P.budget}.` : 'Pace: ' + P.note);
+    const AL = E.alerts(C, R, d, P, S.tasks, new Date().toISOString().slice(0, 10));
+    lines.push('Alerts: ' + (AL.length ? AL.map(a => `[${a.severity}] ${a.title}: ${a.detail}`).join(' | ') : 'none') + '.');
     lines.push(`Open tasks: ${H.openTasks().length}.`);
     return lines.join('\n');
   }
@@ -949,13 +1113,13 @@ aside.chat{border-left:1px solid var(--line);background:var(--surface);display:f
     const { C } = D(); const camps = C.campaigns.map(c => `${c.campaign_id} ${c.campaign_name} (${c.channel || 'new'})`).join('; ');
     return `You are the Growth Analyst copilot inside the CampusFest growth center, used by the festival's growth team (lead: Vidit Jain). The team is planning a Mumbai 2026 college fest and uses the CampusFest 2025 dataset as last year's evidence.
 
-Facts about the app right now: the selected "as of" date is ${S.asOf} (end of day IST). Real today's date is ${new Date().toISOString().slice(0, 10)}. Campaigns: ${camps}. Data edits applied on top of the original source: ${S.edits.length}. Storage mode: ${S.mode}.
+Facts about the app right now: the selected "as of" date is ${S.asOf} (end of day IST). Real today's date is ${new Date().toISOString().slice(0, 10)}. Campaigns: ${camps}. Data source: ${H.baseInfo() ? 'an IMPORTED file "' + H.baseInfo().name + '" (not the original dataset)' : 'the original CampusFest 2025 dataset'}. Data edits applied on top: ${S.edits.length}. Storage mode: ${S.mode}.
 
 CURRENT DATA SNAPSHOT (computed by the app's code from the live data just now, as of ${S.asOf}; it already reflects any data edits):
 ${snapshot()}
 
 How to work:
-0. Speed matters. If the snapshot above directly answers the question for the selected as-of date, answer from it without calling tools. Call tools for anything else: other dates, trends, period comparisons, filters or counts not in the snapshot, the 2026 plan, tasks, definitions, new arithmetic, or actions.
+0. Speed matters. If the snapshot above directly answers the question for the selected as-of date, answer from it without calling tools. Call tools for anything else: other dates, trends, period comparisons, filters or counts not in the snapshot, the 2026 plan or what-if budget moves (simulate_plan_change), tasks, definitions, new arithmetic, or actions.
 1. Every number you state must come from the snapshot or a tool result in THIS answer. Do not use numbers from memory or general knowledge, and do not reuse numbers from earlier turns without re-checking, because the data may have changed. For any arithmetic you report (shares, differences, ratios, projections), call calculate.
 2. Default to the selected as-of date unless the user names another date.
 3. Lead with the direct answer in one or two sentences, then the supporting numbers. Be brief: short paragraphs or a few "- " bullets. No tables, no headings. Use ₹ and Indian digit grouping.
@@ -980,7 +1144,7 @@ How to work:
   }
   function scroll() { msgsEl.scrollTop = msgsEl.scrollHeight; }
   function addMsg(cls, content) { const el = h('div', { class: 'msg ' + cls }); if (typeof content === 'string') el.append(cls === 'bot' ? md(content) : content); else el.append(content); msgsEl.append(el); scroll(); return el; }
-  const LABELS = { get_overview: 'overview', get_campaign_metrics: 'campaign metrics', get_timeseries: 'trend', compare_periods: 'period comparison', get_diagnosis: 'diagnosis rules', query_records: 'record query', get_plan_2026: '2026 plan', list_tasks: 'tasks', get_data_definitions: 'definitions', calculate: 'calculator', propose_action: 'drafted action' };
+  const LABELS = { get_overview: 'overview', get_campaign_metrics: 'campaign metrics', get_timeseries: 'trend', compare_periods: 'period comparison', get_diagnosis: 'diagnosis rules', query_records: 'record query', get_plan_2026: '2026 plan', get_alerts_and_pace: 'alerts and pace', simulate_plan_change: 'what-if', list_tasks: 'tasks', get_data_definitions: 'definitions', calculate: 'calculator', propose_action: 'drafted action' };
 
   function pendingCard(id) {
     const a = chat.pending[id]; if (!a) return null; let desc;
@@ -1033,9 +1197,9 @@ How to work:
     inputEl = h('textarea', { rows: 2, placeholder: 'Ask about campaigns, targets, budgets or tasks', 'aria-label': 'Ask the copilot', onkeydown: e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); const v = inputEl.value; inputEl.value = ''; ask(v); } } });
     sendBtn = h('button', { class: 'btn primary', onclick: () => { const v = inputEl.value; inputEl.value = ''; ask(v); } }, 'Ask');
     stopBtn = h('button', { class: 'btn', hidden: true, onclick: () => chat.ctl && chat.ctl.abort() }, 'Stop');
-    const sugg = ['Why did Paid Social underperform, and what should we do?', 'Which campaign had the weakest show-up rate and why?', 'Compare registrations in the 2 weeks before the event with the 2 weeks before that', 'How many people came on both days?', 'What was our revenue from ticket sales?', 'If we move ₹30,000 from Creators to College Partnerships, what changes?'];
+    const sugg = ['Why did Paid Social underperform, and what should we do?', 'Which campaign had the weakest show-up rate and why?', 'Compare registrations in the 2 weeks before the event with the 2 weeks before that', 'How many people came on both days?', 'What was our revenue from ticket sales?', 'If we move ₹20,000 from Creators to College Partnerships in the base plan, what changes?', 'What alerts would we have seen on 20 March 2025?'];
     root.replaceChildren(
-      h('div', { class: 'ch' }, h('div', { class: 'head', style: 'margin:0' }, h('h2', null, 'Growth copilot'), h('div', null, h('button', { class: 'btn sm ghost', onclick: () => { chat.turns = []; chat.pending = {}; msgsEl.replaceChildren(); intro(); } }, 'Clear'), h('button', { class: 'btn sm', onclick: () => window.GC_toggleChat(false) }, 'Close'))), h('p', null, 'Answers from this app\'s live data through calculation tools. Actions are saved only after you confirm.')),
+      h('div', { class: 'ch' }, h('div', { class: 'head', style: 'margin:0' }, h('h2', null, 'Growth copilot'), h('div', null, h('button', { class: 'btn sm accent', onclick: () => ask(`Give me the growth brief as of ${S.asOf}: (1) what changed in the last 7 days vs the 7 before, (2) the top 3 risks from the alerts and pace, (3) the top 3 actions with owner and a KPI. Keep it under 150 words. Then propose tasks for the top 2 actions.`) }, 'Weekly brief'), ' ', h('button', { class: 'btn sm ghost', onclick: () => { chat.turns = []; chat.pending = {}; msgsEl.replaceChildren(); intro(); } }, 'Clear'), h('button', { class: 'btn sm', onclick: () => window.GC_toggleChat(false) }, 'Close'))), h('p', null, 'Answers from this app\'s live data through calculation tools. Actions are saved only after you confirm.')),
       msgsEl, h('div', { class: 'suggest' }, sugg.map(s => h('button', { onclick: () => ask(s) }, s))), h('div', { class: 'composer' }, inputEl, sendBtn, stopBtn));
     intro();
   }
