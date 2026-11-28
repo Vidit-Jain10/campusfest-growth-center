@@ -1036,18 +1036,27 @@ How to work:
     return out;
   }
   async function geminiCall(payload) {
-    const r = await fetch('/api/chat', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload), signal: chat.ctl.signal });
+    const ctl = new AbortController(); let timedOut = false; const onStop = () => ctl.abort(); chat.ctl.signal.addEventListener('abort', onStop);
+    const timer = setTimeout(() => { timedOut = true; ctl.abort(); }, 75000);
+    let r;
+    try { r = await fetch('/api/chat', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload), signal: ctl.signal }); }
+    catch (e) { if (timedOut) throw { code: 'timeout', message: 'Gemini did not reply within 75 seconds, most likely because it is overloaded. Try again in a minute or ask a narrower question.' }; throw e; }
+    finally { clearTimeout(timer); chat.ctl.signal.removeEventListener('abort', onStop); }
     let data = null; try { data = await r.json(); } catch (e) { }
-    if (!r.ok) { const msg = (data && (data.error && (data.error.message || data.error))) || ('HTTP ' + r.status); throw { code: r.status === 429 ? 'rate_limited' : 'gemini_error', message: String(msg) }; }
+    if (!r.ok) {
+      if (r.status === 504) throw { code: 'timeout', message: 'The server stopped waiting for Gemini (timeout). Gemini is probably busy; try again in a minute.' };
+      const msg = (data && (data.error && (data.error.message || data.error))) || ('HTTP ' + r.status); throw { code: r.status === 429 ? 'rate_limited' : 'gemini_error', message: String(msg) };
+    }
     return data;
   }
   async function askGemini(toolsEl, body, bubble) {
     chat.ctl = new AbortController();
     const contents = geminiContents(); const decls = geminiDecls(); let text = '';
     try {
-      for (let round = 0; round < 8; round++) {
+      for (let round = 0; round < 7; round++) {
+        body.replaceChildren(round ? `Working on it, step ${round + 1}…` : 'Thinking…');
         const payload = { systemInstruction: { parts: [{ text: rules() }] }, contents, tools: [{ functionDeclarations: decls }], generationConfig: { temperature: 0.2 } };
-        if (round === 7) payload.toolConfig = { functionCallingConfig: { mode: 'NONE' } };
+        if (round === 6) payload.toolConfig = { functionCallingConfig: { mode: 'NONE' } };
         const data = await geminiCall(payload);
         const cand = data && data.candidates && data.candidates[0];
         if (!cand || !cand.content) { const why = (data && data.promptFeedback && data.promptFeedback.blockReason) || (cand && cand.finishReason) || 'no answer'; throw { code: 'gemini_error', message: 'Gemini returned no answer (' + why + ')' }; }
@@ -1066,7 +1075,7 @@ How to work:
       if (!text) text = 'I could not finish this answer. Try asking a narrower question.';
       body.replaceChildren(md(text)); chat.turns.push({ role: 'assistant', content: text });
     } catch (e) {
-      if (e && e.name === 'AbortError') { body.replaceChildren(); bubble.append(h('div', { class: 'sub' }, 'Stopped.')); return; }
+      if (e && e.name === 'AbortError' && e.code !== 'timeout') { body.replaceChildren(); bubble.append(h('div', { class: 'sub' }, 'Stopped.')); return; }
       body.replaceChildren(); bubble.append(h('div', { class: 'sub' }, e && e.code === 'rate_limited' ? 'The free Gemini quota is busy. Wait a minute and ask again.' : 'The copilot could not answer: ' + ((e && e.message) || 'unknown error')));
     }
   }
