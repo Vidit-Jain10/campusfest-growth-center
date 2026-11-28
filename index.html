@@ -9,6 +9,7 @@
 @media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--paper:#0F141D;--surface:#171E2A;--sunk:#1F2836;--ink:#E7ECF5;--muted:#9AA5BA;--line:#2C3648;--accent:#F0B429;--accent-ink:#F7D27A;--accent-soft:#3A2F12;--scale:#4CC79A;--scale-soft:#173428;--change:#E8B64C;--change-soft:#352A12;--stop:#F07A6A;--stop-soft:#3A1E1B;--info:#7EA4F2;--info-soft:#1B2740;--s1:#7EA4F2;--s2:#F0B429;--s3:#4CC79A;--s4:#F07A6A;--s5:#B793E6;--s6:#4FC3D6;--s7:#C9A27E;color-scheme:dark}}
 :root[data-theme="dark"]{--paper:#0F141D;--surface:#171E2A;--sunk:#1F2836;--ink:#E7ECF5;--muted:#9AA5BA;--line:#2C3648;--accent:#F0B429;--accent-ink:#F7D27A;--accent-soft:#3A2F12;--scale:#4CC79A;--scale-soft:#173428;--change:#E8B64C;--change-soft:#352A12;--stop:#F07A6A;--stop-soft:#3A1E1B;--info:#7EA4F2;--info-soft:#1B2740;--s1:#7EA4F2;--s2:#F0B429;--s3:#4CC79A;--s4:#F07A6A;--s5:#B793E6;--s6:#4FC3D6;--s7:#C9A27E;color-scheme:dark}
 *,*::before,*::after{box-sizing:inherit}
+[hidden]{display:none !important}
 html{scroll-padding-top:env(safe-area-inset-top,0px)}
 html,body{margin:0;height:100%}
 body{background:var(--paper);color:var(--ink);font:15px/1.5 "Source Sans 3","Segoe UI",system-ui,-apple-system,sans-serif;-webkit-font-smoothing:antialiased}
@@ -401,7 +402,30 @@ aside.chat{border-left:1px solid var(--line);background:var(--surface);display:f
     return { rows, result, params: P };
   }
 
-  root.GCEngine = { KEYS, TABLE_LABELS, decode, applyEdits, clean, compute, targetCheck, series, diagnose, plan, addDays, ratio };
+
+  // Naive vs correct numbers for each known data trap.
+  function trapChecks(withEdits, C, R) {
+    const raw = withEdits; const ext = pid => C.ptype.get(pid) === 'external';
+    const ck = raw.checkins.rows; const ckD = C.c.checkins;
+    const admittedRows = ckD.filter(k => k.result === 'admitted').length;
+    const daySum = R.attendanceByDay.reduce((a, b) => a + b.distinct_attendees, 0);
+    const regAll = C.c.registrations.filter(r => r.registered_at && r.registered_at <= R.cutoff).length;
+    const names = new Set(C.c.people.map(p => p.person_name)).size;
+    const launch = C.c.targets.slice().sort((a, b) => String(a.effective_at).localeCompare(String(b.effective_at)))[0];
+    return [
+      { trap: 'Counting check-in rows as attendees', naive: ck.filter(k => k.occurred_at && k.occurred_at <= R.cutoff).length, correct: R.total.attendees, why: 'Rows include import copies, denied, pending and unverified attempts, staff/test people and repeat visits. Count distinct external people with admitted + verified.' },
+      { trap: 'Counting admitted rows', naive: admittedRows, correct: R.total.attendees, why: 'One person can have several admitted scans; admitted also needs verified and external.' },
+      { trap: 'Adding the two event days', naive: daySum, correct: R.total.attendees, why: R.bothDays + ' people came on both days. Unique attendance is never the sum of days.' },
+      { trap: 'Using every status row', naive: raw.history.rows.filter(h => h.effective_at && h.effective_at <= R.cutoff).length, correct: R.total.confirmed_people, why: 'Each registration has 1-4 status versions. Only the latest version per registration counts (shown: confirmed people).' },
+      { trap: 'Including internal registrations', naive: regAll, correct: R.total.registered_people, why: 'Internal, staff and test people are excluded from every people count.' },
+      { trap: 'Counting form starts as people', naive: R.total.registration_starts_anonymous, correct: R.total.started_registration_people, why: 'Daily form starts are anonymous events with repeats. Identified people who started a form are counted once.' },
+      { trap: 'Treating summed reach as people', naive: R.total.reach_sum_not_unique, correct: null, why: 'Reach is reported per day with no identity overlap, so it cannot be turned into unique people.' },
+      { trap: 'Comparing to the launch target', naive: launch ? Number(launch.registration_goal) : null, correct: R.target ? Number(R.target.registration_goal) : null, why: 'Registration goal in force on the selected date (' + (R.target ? R.target.target_version : 'none') + ').' },
+      { trap: 'Joining people on names', naive: names, correct: C.c.people.length, why: 'Different people share names. Distinct names vs distinct person IDs; always join on IDs.' }
+    ];
+  }
+
+  root.GCEngine = { trapChecks, KEYS, TABLE_LABELS, decode, applyEdits, clean, compute, targetCheck, series, diagnose, plan, addDays, ratio };
 })(typeof window !== 'undefined' ? window : globalThis);
 </script>
 <script>(function () {
@@ -416,7 +440,7 @@ aside.chat{border-left:1px solid var(--line);background:var(--surface);display:f
     params: { elasticity: 1.25, showLift: 0.08, showCap: 0.92, headlineRegs: 1000, headlineShow: 0.8, capacityPerDay: 5000, walkInRate: '', day1Share: '', idToReg: '' },
     lines: { C01: { base: 60000, stretch: 80000 }, C02: { base: 40000, stretch: 40000 }, C03: { base: 20000, stretch: 20000 }, C04: { base: 80000, stretch: 150000 }, C05: { base: 50000, stretch: 90000 }, C06: { base: 20000, stretch: 25000 }, C07: { base: 30000, stretch: 45000 } }
   };
-  const S = { edits: [], meta: {}, tasks: [], plan: null, asOf: HIST_END, tab: 'overview', mode: 'loading', chatOpen: true, data: { table: 'daily', q: '', page: 0 } };
+  const S = { edits: [], meta: {}, tasks: [], plan: null, asOf: HIST_END, tab: 'overview', mode: 'loading', chatOpen: window.innerWidth > 900, data: { table: 'daily', q: '', page: 0 } };
   window.GC_STATE = S;
   let C, R, Rend;
   function recompute() { C = E.clean(E.applyEdits(ORIG, S.edits)); R = E.compute(C, S.asOf); Rend = E.compute(C, HIST_END); window.GC_DERIVED = { C, R, Rend }; }
@@ -565,6 +589,7 @@ aside.chat{border-left:1px solid var(--line);background:var(--surface);display:f
     for (const [k, l] of [['overview', 'Overview'], ['campaigns', 'Campaigns'], ['plan', 'Plan 2026'], ['tasks', 'Tasks'], ['data', 'Data'], ['method', 'How numbers are counted']])
       nav.append(h('button', { role: 'tab', 'aria-selected': S.tab === k ? 'true' : 'false', onclick: () => { S.tab = k; renderAll(); } }, l, k === 'tasks' ? ` (${openTasks().length})` : ''));
   }
+  window.GC_toggleChat = open => { S.chatOpen = open === undefined ? !S.chatOpen : open; layout(); renderTop(); };
   function layout() { document.getElementById('body').className = 'body' + (S.chatOpen ? ' withchat' : ''); document.getElementById('chat').hidden = !S.chatOpen; }
 
   function renderAll() { if (!C) return; renderTop(); const m = document.getElementById('main'); const y = m.scrollTop; m.replaceChildren(); if (S.mode === 'local' && S.modeReason) m.append(h('div', { class: 'banner' }, S.modeReason)); const fn = { overview: renderOverview, campaigns: renderCampaigns, plan: renderPlan, tasks: renderTasks, data: renderData, method: renderMethod }[S.tab]; fn(m); m.scrollTop = y; }
@@ -632,7 +657,10 @@ aside.chat{border-left:1px solid var(--line);background:var(--surface);display:f
     att.append(h('div', { class: 'kpis' }, R.attendanceByDay.map(d => k(d.day + ' distinct', fmt(d.distinct_attendees))), k('Came both days', fmt(R.bothDays)), k('Walk-ins (no registration)', fmt(T.attendees_walk_in)), k('Open tasks', fmt(openTasks().length))));
     const dq = C.quality.duplicates; const dqTxt = Object.entries(dq).filter(([, v]) => v).map(([kk, v]) => `${v} in ${kk}`).join(', ');
     att.append(h('p', { class: 'sub', style: 'margin-top:.7rem' }, `Import copies removed: ${dqTxt || 'none'}. Internal, staff and test people excluded. Daily figures add up to ${fmt(R.attendanceByDay.reduce((a, b) => a + b.distinct_attendees, 0))} but unique attendees are ${fmt(T.attendees)}, so never add days together. ${S.edits.length ? S.edits.length + ' data edit(s) applied on top of the original source.' : 'Showing the original source data.'}`));
-    m.append(h('div', { class: 'grid' }, hero, h('div', { class: 'grid g2' }, tgt, chartP), h('div', { class: 'grid g2' }, dec, h('div', { class: 'grid' }, costP, att))));
+    const tc = E.trapChecks(E.applyEdits(ORIG, S.edits), C, R);
+    const trapP = h('section', { class: 'panel', id: 'data-traps' }, h('div', { class: 'head' }, h('h2', null, 'Data traps handled'), h('span', { class: 'sub' }, 'The naive number vs the number this app uses, as of ' + S.asOf)),
+      h('div', { class: 'scroll' }, h('table', null, h('thead', null, h('tr', null, h('th', null, 'Trap'), h('th', { class: 'n' }, 'Naive'), h('th', { class: 'n' }, 'Correct'), h('th', null, 'Why'))), h('tbody', null, tc.map(t => h('tr', null, h('td', null, t.trap), h('td', { class: 'n' }, t.money ? inr(t.naive) : fmt(t.naive)), h('td', { class: 'n' }, h('strong', null, t.correct === null ? 'not people' : (t.money ? inr(t.correct) : fmt(t.correct)))), h('td', { class: 'sub' }, t.why)))))));
+    m.append(h('div', { class: 'grid' }, hero, h('div', { class: 'grid g2' }, tgt, chartP), h('div', { class: 'grid g2' }, dec, h('div', { class: 'grid' }, costP, att)), trapP));
   }
 
   // ---------- campaigns ----------
@@ -860,7 +888,7 @@ aside.chat{border-left:1px solid var(--line);background:var(--surface);display:f
         return { today: new Date().toISOString().slice(0, 10), count: t.length, tasks: t.slice(0, 40).map(x => ({ id: x.id, title: x.title, campaign: H.campaignName(x.campaign_id), owner: x.owner, due: x.due, status: x.status, priority: x.priority, kpi: x.kpi, rationale: x.rationale, source: x.source })) }; } },
     { name: 'get_data_definitions', description: 'How each number is counted, what the dataset covers, and what it does NOT contain. Call this before saying the data cannot answer something, and when the user asks how a metric is defined.',
       inputSchema: { type: 'object', properties: {} },
-      execute: () => ({ coverage: '15 Jan to 20 Apr 2025, fictional CampusFest 2025, event 12-13 Apr 2025 (used as last year\'s baseline for a Mumbai 2026 plan).', tables: Object.values(E.TABLE_LABELS), definitions: { attendee: 'distinct external person with an admitted AND verified check-in', registered: 'distinct external person with a registration (cancelled still counted as registered)', status: 'latest status version per registration at or before the date', identified: 'external person first seen at or before the date, credited to first campaign', spend: 'net whole INR on posting date', attribution: 'campaign recorded on registration/check-in; walk-ins unattributed', anonymous: 'impressions/clicks/reach/sessions are event counts, not people; summed reach is not unique reach' }, interaction_types: ['page_visit', 'brochure_download', 'registration_start', 'event_question_submitted', 'nurture_email_sent', 'nurture_email_opened', 'nurture_email_clicked', 'opted_out'], not_in_data: ['age, gender, college, city or location of people', 'ticket prices, revenue, sponsorship', 'creative / ad-level or post-level results', 'unique reach across days', 'why people did not attend or cancelled', 'competitor events, weather, exam dates', 'any 2026 actuals (2026 figures are plan assumptions)', 'cost of walk-ins or offline activity'] }) },
+      execute: () => ({ trap_checks_naive_vs_correct: E.trapChecks(E.applyEdits(E.decode(JSON.parse(document.getElementById('raw-data').textContent)), S.edits), D().C, D().R).map(t => ({ trap: t.trap, naive: t.naive, correct: t.correct })), coverage: '15 Jan to 20 Apr 2025, fictional CampusFest 2025, event 12-13 Apr 2025 (used as last year\'s baseline for a Mumbai 2026 plan).', tables: Object.values(E.TABLE_LABELS), definitions: { attendee: 'distinct external person with an admitted AND verified check-in', registered: 'distinct external person with a registration (cancelled still counted as registered)', status: 'latest status version per registration at or before the date', identified: 'external person first seen at or before the date, credited to first campaign', spend: 'net whole INR on posting date', attribution: 'campaign recorded on registration/check-in; walk-ins unattributed', anonymous: 'impressions/clicks/reach/sessions are event counts, not people; summed reach is not unique reach' }, interaction_types: ['page_visit', 'brochure_download', 'registration_start', 'event_question_submitted', 'nurture_email_sent', 'nurture_email_opened', 'nurture_email_clicked', 'opted_out'], not_in_data: ['age, gender, college, city or location of people', 'ticket prices, revenue, sponsorship', 'creative / ad-level or post-level results', 'unique reach across days', 'why people did not attend or cancelled', 'competitor events, weather, exam dates', 'any 2026 actuals (2026 figures are plan assumptions)', 'cost of walk-ins or offline activity'] }) },
     { name: 'calculate', description: 'Exact arithmetic. Pass one expression using numbers, + - * / ( ) and ^. Use for EVERY calculation you report (shares, differences, projections), never mental math.',
       inputSchema: { type: 'object', properties: { expression: { type: 'string' } }, required: ['expression'] },
       execute: (i) => { const ex = String(i.expression || '').replace(/,/g, '').replace(/\^/g, '**'); if (!/^[0-9+\-*/().\s*e]+$/i.test(ex) || /[a-df-z]/i.test(ex)) throw new Error('Only numbers and + - * / ( ) ^ are allowed'); const v = Function('"use strict";return (' + ex + ')')(); if (typeof v !== 'number' || !isFinite(v)) throw new Error('Result is not a finite number'); return { expression: i.expression, result: Math.round(v * 1e6) / 1e6 }; } },
@@ -991,7 +1019,7 @@ How to work:
     stopBtn = h('button', { class: 'btn', hidden: true, onclick: () => chat.ctl && chat.ctl.abort() }, 'Stop');
     const sugg = ['Why did Paid Social underperform, and what should we do?', 'Which campaign had the weakest show-up rate and why?', 'Compare registrations in the 2 weeks before the event with the 2 weeks before that', 'How many people came on both days?', 'What was our revenue from ticket sales?', 'If we move ₹30,000 from Creators to College Partnerships, what changes?'];
     root.replaceChildren(
-      h('div', { class: 'ch' }, h('div', { class: 'head', style: 'margin:0' }, h('h2', null, 'Growth copilot'), h('button', { class: 'btn sm ghost', onclick: () => { chat.turns = []; chat.pending = {}; msgsEl.replaceChildren(); intro(); } }, 'Clear')), h('p', null, 'Answers from this app\'s live data through calculation tools. Actions are saved only after you confirm.')),
+      h('div', { class: 'ch' }, h('div', { class: 'head', style: 'margin:0' }, h('h2', null, 'Growth copilot'), h('div', null, h('button', { class: 'btn sm ghost', onclick: () => { chat.turns = []; chat.pending = {}; msgsEl.replaceChildren(); intro(); } }, 'Clear'), h('button', { class: 'btn sm', onclick: () => window.GC_toggleChat(false) }, 'Close'))), h('p', null, 'Answers from this app\'s live data through calculation tools. Actions are saved only after you confirm.')),
       msgsEl, h('div', { class: 'suggest' }, sugg.map(s => h('button', { onclick: () => ask(s) }, s))), h('div', { class: 'composer' }, inputEl, sendBtn, stopBtn));
     intro();
   }
