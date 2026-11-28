@@ -531,7 +531,7 @@ aside.chat{border-left:1px solid var(--line);background:var(--surface);display:f
   window.GC_UI = { h, fmt, inr, pct, toast };
 
   // ---------- storage: shared db when writable, otherwise this browser ----------
-  const LS = 'campusfest-growth-center-v1';
+  const LS = 'campusfest-growth-center-v2';
   const Store = {
     db: null, subs: [],
     readLocal() { try { return JSON.parse(localStorage.getItem(LS) || 'null'); } catch (e) { return null; } },
@@ -582,11 +582,16 @@ aside.chat{border-left:1px solid var(--line);background:var(--surface);display:f
   };
   window.GC_API = API;
   function starterTasks() {
-    const mk = (title, campaign_id, owner, due, priority, status, rationale) => ({ id: uid('t'), title, campaign_id, owner, due, priority, status, rationale, source: 'Example (simulated)', created_at: new Date().toISOString() });
+    const mk = (title, campaign_id, owner, due, priority, status, kpi, rationale) => ({ id: uid('t'), title, campaign_id, owner, due, priority, status, kpi, rationale, source: 'Plan (Slide 2)', created_at: new Date().toISOString() });
     return [
-      mk('Sign 25 Mumbai college councils for group registration', 'C04', 'Meera Iyer', '2026-12-15', 'High', 'In progress', 'College Partnerships had the best show-up rate (85.6%) at ₹81 per attendee in 2025.'),
-      mk('Cap Paid Social to retargeting only; test 2 creatives', 'C02', 'Arjun Verma', '2026-12-10', 'High', 'To do', 'Paid Social cost ₹274 per attendee and only half of its registrants came.'),
-      mk('Draft referral reward: bring 3 friends, skip the queue', 'C05', 'Dev Malhotra', '2026-12-20', 'Medium', 'To do', 'Referrals were the cheapest channel at ₹69 per attendee.')
+      mk('#1 Partnerships: pilot 5 college councils before signing 40', 'C04', 'Meera Iyer', '2026-12-15', 'High', 'In progress', 'Lead rate ≥10% of students reached · CAC ≤₹110 · show-up ≥80%', 'College Partnerships had the best 2025 show-up (85.6%) at ₹81 per attendee. Strategy #1, ICE 486.'),
+      mk('#1 Partnerships: inter-college competition calendar with clubs', 'C07', 'Nisha Rao', '2026-12-20', 'Medium', 'To do', 'Competitions open by Wk 5', 'Community Groups showed up at 82.5%; competitions are the hook that brings groups.'),
+      mk('#2 Show-up engine: WhatsApp reminders + 48-hour reconfirm with a 10% holdout', '', 'Arjun Verma', '2026-12-22', 'High', 'To do', 'Show-up lift ≥+8 pts vs holdout · max 4 messages', '575 confirmed people did not attend in 2025 (≈₹56K of acquisition spend). Strategy #2, ICE 432.'),
+      mk('#3 Referral loop: A/B test rewards (queue-skip vs merch)', 'C05', 'Dev Malhotra', '2027-01-10', 'Medium', 'To do', 'CAC ≤₹94 · referred show-up ≥78%', 'Referrals were the cheapest channel at ₹69 per attendee. Strategy #3, ICE 392.'),
+      mk('#4 Ambassadors: recruit 40 in non-partner colleges + weekly leaderboard', 'C01', 'Vidit Jain', '2027-01-05', 'Medium', 'To do', 'CAC ≤₹121 · show-up ≥75% · drop bottom 20% monthly', 'Ambassadors: 75% show-up at ₹108. Interim owner until a new ambassador lead is hired. Strategy #4, ICE 196.'),
+      mk('#5 Headline act: "guess the artist" demand test before paying the fee', '', 'Vidit Jain', '2027-01-15', 'Medium', 'To do', '≥1,000 interest sign-ups before booking', 'Biggest single lever but no evidence in the data, so it is an option bet. Strategy #5, ICE 81.'),
+      mk('Cut Paid Social to retargeting only (₹93K → ₹40K)', 'C02', 'Arjun Verma', '2026-12-10', 'High', 'In progress', 'Retargeting CAC ≤₹200 or stop', 'Paid Social: ₹274 per attendee, 50% show-up, 12.2% opt-outs.'),
+      mk('Reduce Creators to a ₹20K test', 'C03', 'Nisha Rao', '2026-12-05', 'Low', 'Done', 'Test CAC ≤₹150 or stop', 'Creators: ₹337 per attendee, the worst channel in 2025.')
     ];
   }
 
