@@ -4,7 +4,7 @@
 
 | Deliverable | Link |
 |---|---|
-| Working product (public, no login) | campusfest-growth-center-two-delta.vercel.app |
+| Working product (public, no login) | https://campusfest-growth-center-two-delta.vercel.app |
 | 3-slide strategy PDF | https://drive.google.com/drive/folders/1GOg0D2Cw68f8csCdd2GpxIDOp3TBDzZA?usp=drive_link|
 | Demo video (backup if the AI service is busy) | https://drive.google.com/drive/folders/1ho84aW_OzQpslRkPT9avb2DW2nGcEkqT?usp=drive_link |
 
